@@ -1,13 +1,99 @@
-# Procurement assistant demo
+# Agentic Procurement Automation
 
-A single-user Slack assistant that compares recorded suppliers, collects purchase details,
-and writes to ERPNext only after an approval-button click. Approval submits orders within
-`ORDER_SUBMIT_LIMIT` (default 5,000); larger orders need a different approver to submit the draft.
+A procurement copilot that connects **Slack, an LLM, and ERPNext**. Buyers can compare
+suppliers, investigate invoice discrepancies, ask about purchasing policy, and prepare
+purchase orders through conversation. ERP changes require an authorised user's button click.
 
-## Run
+The project is built for a single-company demo, with persistent conversation state,
+evidence-backed recommendations, and an auditable approval workflow.
 
-Configure `.env` from `.env.example`, including OpenAI and Slack credentials, the Slack channel,
-an approver's Slack user ID, and `APP_TIMEZONE` (default `Europe/Berlin`). With ERPNext seeded:
+## Capabilities
+
+- **Supplier recommendations:** compare recorded suppliers by historical price and delivery
+  performance, request ranked options, exclude suppliers, or delegate a choice to the model.
+- **Conversational purchasing:** specify a supplier directly, choose a shortlist option, and
+  revise quantities or delivery dates. Missing details trigger clarification.
+- **Policy questions:** retrieve relevant purchasing-policy sections and answer with citations.
+- **Invoice investigation:** calculate discrepancies between invoices and purchasing records,
+  then combine invoice, order, and policy evidence in one investigation.
+- **Controlled ERP actions:** validate proposals, invalidate old approvals after revisions,
+  and record approval and execution events in the application database.
+
+Example requests:
+
+> Which suppliers can provide ITEM-A? Compare price and delivery history.
+>
+> Buy 20 units of ITEM-A from the cheapest supplier, needed next Friday.
+>
+> Make that 30 units.
+>
+> Check this invoice against its purchase order and our invoice-match policy.
+
+Use actual ERP item codes, supplier names, and invoice identifiers. `ITEM-A` is a synthetic
+test-fixture item; the Mizan demo dataset includes codes such as `S-66100`.
+
+## Tech stack
+
+| Technology | Role |
+| --- | --- |
+| Python 3.11+ | Application, procurement calculations, validation, and execution logic |
+| LangGraph | Explicit workflow graph and bounded, iterative research tool loop |
+| LangChain / langchain-openai | Chat-model integration, tool schemas, and structured outputs |
+| OpenAI | Request interpretation, supplier ranking, and evidence-based explanations; default model: `gpt-4.1-mini` |
+| Slack Bolt / Slack SDK | Socket Mode listener, threaded conversations, commands, and approval buttons |
+| ERPNext / Frappe REST API | System of record for suppliers, items, purchase orders, receipts, and invoices |
+| PostgreSQL / SQLAlchemy / Psycopg | Conversation state, proposals, payload fingerprints, and audit events |
+| Pydantic / pydantic-settings | Typed requests, proposal validation, and environment configuration |
+| FastEmbed / BAAI bge-small-en-v1.5 | Local policy embeddings and in-process similarity retrieval |
+| HTTPX / Tenacity | ERP API requests, timeouts, and retries for eligible read-client failures |
+| Docker Compose | Local ERPNext stack and application PostgreSQL |
+| uv / pytest / respx / Ruff / mypy / GitHub Actions | Dependency management, tests, HTTP mocks, linting, type checks, and CI |
+
+ERPNext runs with MariaDB and Redis in its own Docker stack. The application uses a separate
+PostgreSQL database. Its container image includes pgvector, while current policy retrieval
+uses an in-process vector cache rather than a PostgreSQL vector index.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    A[Slack message and saved context] --> B[Interpret request]
+    B -->|Research| C[LLM chooses a read tool]
+    C --> D[Supplier, policy, invoice, or order evidence]
+    D -->|Further investigation| C
+    D --> E[Validate references and return answer]
+    B -->|Purchase or revision| F[Resolve details and validate proposal]
+    F --> G[Approval card in Slack]
+    G -->|Authorised button click| H[ERPNext creation and submission]
+```
+
+The model interprets requests and makes supplier recommendations from retrieved evidence.
+Python checks identifiers, recorded prices, quantities, dates, and proposal integrity.
+The research agent can call `lookup_sellers`, `compare_suppliers`, `search_policy`,
+`check_invoices`, and `get_purchase_order`, choosing another tool after reading a result.
+Research is limited to six tool-selection rounds and ten tool executions per message.
+
+The model has no ERP write tool. Approval handlers reload the stored proposal and enforce
+the approver allowlist. Orders within `ORDER_SUBMIT_LIMIT` (default 5,000, based on line total)
+are created and submitted after approval. Larger orders are saved as drafts until a different
+authorised approver submits them. The Slack card states the action its button will perform.
+
+Conversation state and proposal revisions survive restarts through PostgreSQL. Intermediate
+LangGraph messages last for one invocation; graph checkpointing is not enabled.
+
+## Local setup
+
+Prerequisites: Python 3.11+, uv, Docker Compose, an OpenAI API key, and a Slack app configured
+for Socket Mode, message events, the `/propose` command, and interactive buttons.
+
+1. Install dependencies with `make install` and copy `.env.example` to `.env`.
+2. Configure the OpenAI and Slack credentials, `SLACK_CHANNEL_ID`, and
+   `SLACK_APPROVER_USER_IDS`. Set `APP_TIMEZONE` and `ORDER_SUBMIT_LIMIT` as needed.
+3. Start ERPNext with `make up-erpnext` and `make wait-erpnext`. Complete company setup in
+   the ERPNext UI and configure ERP credentials in `.env`.
+4. For the supplied demo data, follow the [ERPNext discovery notes](docs/erpnext-discovery.md)
+   and run `make seed` after company setup.
+5. Start the application database and listener:
 
 ```sh
 make up-app
@@ -15,40 +101,15 @@ make init-db
 make slack
 ```
 
-The listener also creates missing application tables on startup. Existing proposals are retained.
-Conversation state lives in the new `buyer_conversations` table and survives listener restarts.
+ERPNext is available at `http://localhost:8080`; application PostgreSQL is exposed on port
+`5433`. See [the local ERPNext stack](docker/erpnext/README.md) for details. Docker defaults
+are intended for local development.
 
-## Demo conversation
+Start a supplier comparison in the configured Slack channel, then continue in the same thread
+to prepare and revise a purchase. Normal messages use conversations scoped to thread and user;
+repeated `/propose` commands share a conversation per channel and user.
 
-Use a real item code in your ERP, such as `S-66100` in the Mizan sample.
-`ITEM-A` and `Supplier X` below are placeholders, and are also the synthetic test fixture names.
-
-1. Post: **Which suppliers can provide ITEM-A? Compare price and delivery history.**
-   The bot lists recorded suppliers, historical prices/dates, and delivery scores. No proposal
-   or approval buttons are created.
-2. **Reply in the same Slack thread:** **Prepare an order for 20 units from Supplier X,
-   needed next Friday.** Use an actual supplier from the comparison. The item comes from
-   conversation context. The bot shows an approval card with quantity, date, warehouse and
-   estimated line total.
-3. Reply: **Make that 30 units.** The card is updated with a new immutable proposal ID.
-   Its previous approval ID is invalidated. Supplier, item and delivery date are preserved.
-4. Click **Place order** for a purchase within the submission limit. For a larger purchase,
-   **Create draft PO** saves a draft and a different approver uses **Submit order**. The bot
-   returns the document name and an ERPNext link. **Don't order** rejects the proposal.
-
-Start another thread with **Order some packaging**. The bot asks which item and how many units,
-as well as any remaining required details. Answer in that thread to complete the request.
-Item codes are matched exactly (case-insensitive); arbitrary product descriptions need clarification.
-
-Normal messages use separate conversations per Slack thread and user. Repeated `/propose`
-commands share a conversation per channel/user; replying to a command's bot message starts
-a thread with a snapshot of that command's context. Continue in that thread afterward.
-
-Required dates support `today`, `tomorrow`, weekdays, `next Friday`, and `YYYY-MM-DD`.
-Weekdays resolve to the coming occurrence; `next Friday` on a Friday means seven days later.
-The exact ISO date is shown before approval. Other date phrases trigger clarification.
-
-## Verification
+## Testing
 
 ```sh
 uv run pytest -p no:capture
@@ -57,60 +118,24 @@ uv run ruff check src tests scripts/slack_listen.py scripts/eval_demo.py
 uv run python scripts/eval_demo.py --live
 ```
 
-The live rehearsal uses the configured LLM and API credits, synthetic purchase records, a
-temporary SQLite vault and a recording writer. **It never connects to Slack or ERPNext.**
-It checks the three demo messages, question-only behavior, stale approvals, missing quantities,
-and clarification follow-ups. Unit tests also exercise the ERP writer through mocked HTTP.
-`-p no:capture` avoids a local Conda/readline crash observed with pytest's capture plugin.
+The test suite covers purchase revisions, approval boundaries, supplier validation, policy
+citations, and result-dependent graph investigations. CI runs tests, type checks, and scoped
+linting. `-p no:capture` works around a local Conda/readline issue observed on macOS.
 
-## Boundaries
+The live rehearsal uses the configured LLM and API credits with synthetic records, a temporary
+SQLite database, and a recording ERP writer. It does not connect to Slack or ERPNext.
+The first policy lookup may download the local embedding model.
 
-The model reads the request and, when the buyer asks it to choose, ranks the recorded sellers.
-Python checks that the chosen supplier and price are in those records, validates the quantity
-and date, and stages the draft. A named supplier is used directly. A shortlist does not create
-a purchase until the buyer picks one. The model has no ERP write tool. Approval stays on the button.
+## Scope and data
 
-Prices are historical estimates, not current quotations. Delivery scores describe recorded
-receipt dates across the supplier's history, not current availability or complete delivery.
-This demo does not implement general database Q&A, stock planning, or tax calculations.
-Monetary conversion and purchase-UOM negotiation are outside this single-company demo's scope.
-Confirm commercial terms before approving an order.
+Historical prices are estimates rather than current quotations. Delivery metrics describe
+recorded receipt history and do not confirm stock availability or a future delivery commitment.
+Source-reference validation establishes provenance, not the correctness of every model inference.
 
-## LangGraph workflow
+This demo supports exact item codes and one purchase item at a time. General database analytics,
+stock planning, currency conversion, purchase-unit negotiation, and tax calculations are outside
+its current scope. Confirm commercial terms before approving an order.
 
-The Slack entry point now invokes `agent/graph.py`, an explicit LangGraph `StateGraph`.
-An initial structured intent check distinguishes purchase authorization from research.
-It does not choose the research tools: the investigating model chooses a tool, sees its
-result, and can choose another tool before completing its answer.
-
-```mermaid
-flowchart TD
-    A[Interpret message and saved context] --> B{Purchase or research?}
-    B -->|Purchase, revision, clarification| C[Validate and prepare response or proposal]
-    B -->|Research| D[Model chooses read tools]
-    D -->|Tool calls| E[Validate and execute allowed tools]
-    E -->|Within budget| D
-    D -->|Enough evidence| F[Validate cited answer and show source records]
-    E -->|Budget reached| F
-    C --> G[Slack response]
-    F --> G
-```
-
-Research tools are `lookup_sellers`, `compare_suppliers`, `search_policy`, `check_invoices`,
-and `get_purchase_order`. For example, **Check INV-DEMO against its purchase order and our
-invoice-match policy** can trigger several tools in a single request. Substitute a real invoice
-identifier when using Slack. Supplier rankings are still chosen by the model and validated
-against the records; shortlists remain available for follow-up selections.
-
-Research has a maximum of six tool-selection rounds and ten tool executions per message.
-Unknown tools and invalid arguments return errors to the model; it can correct the request
-within that budget. Final policy, invoice and order references are checked against retrieved
-identifiers, and original source sections/exception figures accompany the answer. These checks
-establish source provenance, not a guarantee that every generated inference is correct.
-
-The graph's intermediate messages live for one invocation. Cross-message buyer state and
-proposal revisions remain in PostgreSQL through `ApprovalVault`; graph checkpoints are not
-enabled. An interrupted investigation restarts on retry. Approval-button handlers continue to
-own ERP creation/submission, including the configured submission limit and second-approver rule.
-Orders within that limit are submitted by approval; larger orders remain drafts for a different
-approver.
+The sample procurement records come from findi360's synthetic Mizan dataset, licensed under
+CC BY 4.0. See [dataset documentation](data/mizan/README.md) and
+[import provenance and transformations](data/mizan/PROVENANCE.txt).
