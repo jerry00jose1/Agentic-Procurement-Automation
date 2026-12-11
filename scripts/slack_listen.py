@@ -19,7 +19,7 @@ from procurement_agent.agent.model import openai_chat_model
 from procurement_agent.approvals.service import ApprovalVault, init_database
 from procurement_agent.approvals.writer import ErpNextDraftWriter
 from procurement_agent.config import Settings, get_settings
-from procurement_agent.erp.client import ErpNextReadClient
+from procurement_agent.erp.records import LazyErpRecords
 from procurement_agent.policy.retrieve import shared_embedder
 from procurement_agent.slack.decisions import apply_decision
 from procurement_agent.slack.item_reply import ItemReply, reply_to_text
@@ -123,81 +123,17 @@ def _answer(
 ) -> ItemReply:
     if not text.strip():
         return ItemReply("Name an item, for example: I need S-66100", None, None, None, None)
-    try:
-        orders, order_items, receipts, receipt_items, invoices, invoice_items = _load(settings)
-    except Exception:
-        logging.getLogger(__name__).exception("ERP lookup failed")
-        return ItemReply("ERPNext is unavailable. Please try again.", None, None, None, None)
-    return reply_to_text(
-        vault,
-        text,
-        orders,
-        order_items,
-        receipts,
-        receipt_items,
-        model,
-        today=datetime.now(ZoneInfo(settings.app_timezone)).date(),
-        conversation_id=conversation_id,
-        invoices=invoices,
-        invoice_items=invoice_items,
-        embedder=shared_embedder(),
-        submit_limit=settings.order_submit_limit,
-    )
-
-
-def _load(
-    settings: Settings,
-) -> tuple[
-    list[dict[str, Any]],
-    list[dict[str, Any]],
-    list[dict[str, Any]],
-    list[dict[str, Any]],
-    list[dict[str, Any]],
-    list[dict[str, Any]],
-]:
-    with ErpNextReadClient(settings) as erp:
-        orders = erp.list_all(
-            "Purchase Order",
-            ["name", "supplier", "transaction_date", "company", "currency", "docstatus"],
-            filters=[["docstatus", "=", 1]],
+    with LazyErpRecords(settings) as records:
+        return reply_to_text(
+            vault,
+            text,
+            model=model,
+            today=datetime.now(ZoneInfo(settings.app_timezone)).date(),
+            conversation_id=conversation_id,
+            embedder=shared_embedder(),
+            submit_limit=settings.order_submit_limit,
+            records=records,
         )
-        order_items = erp.list_all(
-            "Purchase Order Item",
-            [
-                "name",
-                "parent",
-                "item_code",
-                "qty",
-                "uom",
-                "rate",
-                "schedule_date",
-                "description",
-                "warehouse",
-                "received_qty",
-            ],
-            parent="Purchase Order",
-        )
-        receipts = erp.list_all(
-            "Purchase Receipt",
-            ["name", "posting_date", "docstatus"],
-            filters=[["docstatus", "=", 1]],
-        )
-        receipt_items = erp.list_all(
-            "Purchase Receipt Item",
-            ["name", "parent", "purchase_order_item"],
-            parent="Purchase Receipt",
-        )
-        invoices = erp.list_all(
-            "Purchase Invoice",
-            ["name", "supplier", "bill_no", "posting_date", "docstatus"],
-            filters=[["docstatus", "=", 1]],
-        )
-        invoice_items = erp.list_all(
-            "Purchase Invoice Item",
-            ["name", "parent", "item_code", "qty", "rate", "purchase_order", "po_detail"],
-            parent="Purchase Invoice",
-        )
-    return orders, order_items, receipts, receipt_items, invoices, invoice_items
 
 
 def conversation_key(channel: str, user: str, thread_ts: str = "commands") -> str:

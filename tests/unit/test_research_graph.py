@@ -279,3 +279,80 @@ def test_compiled_graph_does_not_leak_evidence_into_next_invocation(world):
     second = compiled.invoke({"text": "Check another invoice"})
     assert "No invoice exceptions" in first["result"][0]
     assert "could not find supporting evidence" in second["result"][0]
+
+
+def test_lazy_records_only_loads_tables_needed_by_the_request(tmp_path):
+    sessions = init_database(f"sqlite:///{tmp_path}/lazy.sqlite")
+    vault = ApprovalVault(sessions, {"BUYER"})
+    calls: list[str] = []
+
+    class TrackingRecords:
+        def orders_and_items(self):
+            calls.append("orders")
+            return (
+                [{"name": "PO-1", "supplier": "Supplier X", "transaction_date": "2026-11-01"}],
+                [{"name": "L1", "parent": "PO-1", "item_code": "ITEM-A", "qty": 2, "rate": 10}],
+            )
+
+        def receipts_and_items(self):
+            calls.append("receipts")
+            return [], []
+
+        def invoices_and_items(self):
+            calls.append("invoices")
+            return (
+                [{"name": "INV-1", "supplier": "Supplier X", "docstatus": 1}],
+                [
+                    {
+                        "parent": "INV-1",
+                        "item_code": "ITEM-A",
+                        "qty": 2,
+                        "rate": 12,
+                        "po_detail": "L1",
+                        "purchase_order": "PO-1",
+                    }
+                ],
+            )
+
+    records = TrackingRecords()
+
+    # Clarify makes zero ERP calls.
+    clarify_model = ResearchModel(messages=iter([]), structured=[root("clarify")])
+    build_buyer_graph(
+        clarify_model, vault, today=TODAY, conversation_id="lazy-1", records=records
+    ).invoke({"text": "Hello"})
+    assert calls == []
+
+    # Policy-only investigation makes zero ERP calls.
+    policy_model = ResearchModel(
+        messages=iter([]),
+        structured=[
+            root("policy"),
+            {"explanation": "Approval is required.", "citation_ids": ["invoice-match"]},
+        ],
+        steps=[call("search_policy", {"query": "invoice match"}), AIMessage(content="Done")],
+    )
+    build_buyer_graph(
+        policy_model,
+        vault,
+        today=TODAY,
+        conversation_id="lazy-2",
+        embedder=FlatEmbedder(),
+        records=records,
+    ).invoke({"text": "What does the policy say?"})
+    assert calls == []
+
+    # Invoice check loads invoices and orders, never receipts.
+    invoice_model = ResearchModel(
+        messages=iter([]),
+        structured=[
+            root("invoice"),
+            {"explanation": "INV-1 has a price mismatch.", "invoice_names": ["INV-1"]},
+        ],
+        steps=[call("check_invoices", {}), AIMessage(content="Done")],
+    )
+    build_buyer_graph(
+        invoice_model, vault, today=TODAY, conversation_id="lazy-3", records=records
+    ).invoke({"text": "Check invoice exceptions"})
+    assert set(calls) == {"invoices", "orders"}
+    assert "receipts" not in calls

@@ -16,7 +16,6 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, ConfigDict, Field
 
-from procurement_agent.agent.evidence import explain_invoices, explain_policy
 from procurement_agent.agent.item_request import FiledPurchase, SellerFact, order_for, seller_facts
 from procurement_agent.agent.recommendations import (
     SupplierDecision,
@@ -24,7 +23,7 @@ from procurement_agent.agent.recommendations import (
     render_recommendations,
 )
 from procurement_agent.approvals.service import ApprovalVault
-from procurement_agent.policy.retrieve import Embedder
+from procurement_agent.erp.records import ProcurementRecords, StaticRecords
 
 
 class BuyerIntent(BaseModel):
@@ -148,42 +147,48 @@ def run_conversation(
     model: BaseChatModel,
     vault: ApprovalVault,
     text: str,
-    orders: list[dict[str, Any]],
-    order_items: list[dict[str, Any]],
-    receipts: list[dict[str, Any]],
-    receipt_items: list[dict[str, Any]],
+    orders: list[dict[str, Any]] | None = None,
+    order_items: list[dict[str, Any]] | None = None,
+    receipts: list[dict[str, Any]] | None = None,
+    receipt_items: list[dict[str, Any]] | None = None,
     *,
     today: date,
     conversation_id: str,
-    invoices: list[dict[str, Any]] | None = None,
-    invoice_items: list[dict[str, Any]] | None = None,
-    embedder: Embedder | None = None,
+    records: ProcurementRecords | None = None,
     intent: BuyerIntent | None = None,
 ) -> tuple[str, FiledPurchase | None]:
     saved = vault.conversation(conversation_id)
     state = Conversation.model_validate_json(saved) if saved else Conversation()
     intent = intent or read_intent(model, text, state, today)
-    codes = sorted({str(row["item_code"]) for row in order_items if row.get("item_code")})
-    lookup = {code.casefold(): code for code in codes}
 
     if intent.action == "clarify":
         return _CAPABILITIES, None
-    if intent.action == "policy":
-        if embedder is None:
-            return "Policy search is unavailable. No purchase was created.", None
-        return explain_policy(model, text, embedder), None
-    if intent.action == "invoice":
-        return (
-            explain_invoices(model, text, invoices, invoice_items, order_items),
-            None,
-        )
+
+    source = records or StaticRecords(
+        orders or [],
+        order_items or [],
+        receipts or [],
+        receipt_items or [],
+    )
+    loaded_orders, loaded_order_items = source.orders_and_items()
+    loaded_receipts, loaded_receipt_items = source.receipts_and_items()
+    codes = sorted(
+        {str(row["item_code"]) for row in loaded_order_items if row.get("item_code")}
+    )
+    lookup = {code.casefold(): code for code in codes}
 
     if intent.action in {"compare", "explain"}:
         code = lookup.get((intent.item or state.context_item or "").casefold())
         if code is None:
             return _ask_item(codes), None
         state.context_item = code
-        facts = seller_facts(code, orders, order_items, receipts, receipt_items)
+        facts = seller_facts(
+            code,
+            loaded_orders,
+            loaded_order_items,
+            loaded_receipts,
+            loaded_receipt_items,
+        )
         if intent.action == "explain" and not state.recommendations:
             return "Compare suppliers first so I can explain a specific recommendation.", None
         objective = state.objective if intent.action == "explain" else intent.objective
@@ -283,7 +288,15 @@ def run_conversation(
     if state.qty is None:
         missing.append("How many units do you need? Please give a positive quantity.")
     facts = (
-        seller_facts(state.item, orders, order_items, receipts, receipt_items) if state.item else []
+        seller_facts(
+            state.item,
+            loaded_orders,
+            loaded_order_items,
+            loaded_receipts,
+            loaded_receipt_items,
+        )
+        if state.item
+        else []
     )
     facts = _eligible(facts, state.excluded_suppliers)
     chosen = _supplier(state.supplier, facts)

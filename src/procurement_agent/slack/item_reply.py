@@ -11,6 +11,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 
 from procurement_agent.agent.graph import run_conversation
 from procurement_agent.approvals.service import ApprovalVault
+from procurement_agent.erp.records import ProcurementRecords
 from procurement_agent.policy.retrieve import Embedder
 from procurement_agent.slack.messages import order_card
 
@@ -27,11 +28,11 @@ class ItemReply:
 def reply_to_text(
     vault: ApprovalVault,
     text: str,
-    orders: list[dict[str, Any]],
-    order_items: list[dict[str, Any]],
-    receipts: list[dict[str, Any]],
-    receipt_items: list[dict[str, Any]],
-    model: BaseChatModel,
+    orders: list[dict[str, Any]] | None = None,
+    order_items: list[dict[str, Any]] | None = None,
+    receipts: list[dict[str, Any]] | None = None,
+    receipt_items: list[dict[str, Any]] | None = None,
+    model: BaseChatModel | None = None,
     *,
     today: date,
     conversation_id: str = "default",
@@ -39,9 +40,12 @@ def reply_to_text(
     invoice_items: list[dict[str, Any]] | None = None,
     embedder: Embedder | None = None,
     submit_limit: float = 5000,
+    records: ProcurementRecords | None = None,
 ) -> ItemReply:
     if not text.strip():
         return _say("Name an item, for example: I need S-66100")
+    if model is None:
+        raise ValueError("A chat model is required.")
     try:
         decision, filed = run_conversation(
             model,
@@ -56,6 +60,7 @@ def reply_to_text(
             invoices=invoices,
             invoice_items=invoice_items,
             embedder=embedder,
+            records=records,
         )
     except Exception:
         logging.getLogger(__name__).exception("Buyer request failed")
