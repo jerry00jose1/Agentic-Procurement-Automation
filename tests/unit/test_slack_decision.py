@@ -4,6 +4,7 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from procurement_agent.approvals.errors import ErpRejectedError
 from procurement_agent.approvals.models import Base
 from procurement_agent.approvals.orders import DraftPurchaseOrder, PurchaseOrderLine
 from procurement_agent.approvals.service import ApprovalVault
@@ -145,3 +146,81 @@ def test_stranger_cannot_approve() -> None:
     saved = vault.get(stored.id)
     assert saved is not None
     assert saved.status == "proposed"
+
+
+def test_erp_rejection_returns_real_message_and_allows_retry() -> None:
+    vault = _vault()
+    stored = _stage(vault)
+
+    class _RejectOnceWriter:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.submissions = 0
+
+        def create_draft(self, order: DraftPurchaseOrder) -> str:
+            self.calls += 1
+            if self.calls == 1:
+                raise ErpRejectedError("Item S-66100 is disabled in ERPNext")
+            return "PUR-ORD-2026-01001"
+
+        def submit(self, name: str) -> None:
+            self.submissions += 1
+
+    writer = _RejectOnceWriter()
+    first = apply_decision(
+        vault,
+        writer,
+        action="approve_proposal",
+        proposal_id=stored.id,
+        user_id="U-APPROVER",
+    )
+    assert "Item S-66100 is disabled in ERPNext" in first
+    assert vault.get(stored.id).status == "proposed"  # type: ignore[union-attr]
+
+    second = apply_decision(
+        vault,
+        writer,
+        action="approve_proposal",
+        proposal_id=stored.id,
+        user_id="U-APPROVER",
+    )
+    assert second == "Submitted purchase order PUR-ORD-2026-01001."
+    assert writer.calls == 2
+    assert writer.submissions == 1
+
+
+def test_ambiguous_create_draft_failure_surfaces_message_and_blocks_duplicate_retry() -> None:
+    vault = _vault()
+    stored = _stage(vault)
+
+    class _TimeoutWriter:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def create_draft(self, order: DraftPurchaseOrder) -> str:
+            self.calls += 1
+            raise RuntimeError("ReadTimeout while creating Purchase Order")
+
+        def submit(self, name: str) -> None:
+            raise AssertionError("submit must not be called")
+
+    writer = _TimeoutWriter()
+    first = apply_decision(
+        vault,
+        writer,
+        action="approve_proposal",
+        proposal_id=stored.id,
+        user_id="U-APPROVER",
+    )
+    assert "ReadTimeout while creating Purchase Order" in first
+    assert vault.get(stored.id).status == "executing"  # type: ignore[union-attr]
+
+    second = apply_decision(
+        vault,
+        writer,
+        action="approve_proposal",
+        proposal_id=stored.id,
+        user_id="U-APPROVER",
+    )
+    assert "Execution already started" in second
+    assert writer.calls == 1

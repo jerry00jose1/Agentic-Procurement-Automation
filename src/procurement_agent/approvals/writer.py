@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import json
+import re
+from typing import Any
 from urllib.parse import quote
 
 import httpx
 
+from procurement_agent.approvals.errors import ErpRejectedError
 from procurement_agent.approvals.orders import DraftPurchaseOrder
 from procurement_agent.config import Settings
+
+_HTML_TAGS = re.compile(r"<[^>]+>")
 
 
 class ErpNextDraftWriter:
@@ -24,11 +29,16 @@ class ErpNextDraftWriter:
     def close(self) -> None:
         self._client.close()
 
+    def __enter__(self) -> ErpNextDraftWriter:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
     def create_draft(self, order: DraftPurchaseOrder) -> str:
-        self._login()
-        response = self._client.post(
+        response = self._request(
+            "POST",
             "/api/resource/Purchase Order",
-            headers=self._headers(),
             json={
                 "doctype": "Purchase Order",
                 "supplier": order.supplier,
@@ -49,7 +59,11 @@ class ErpNextDraftWriter:
                 ],
             },
         )
-        response.raise_for_status()
+        if response.is_error:
+            message = _erp_error(response)
+            if response.status_code < 500:
+                raise ErpRejectedError(message)
+            raise RuntimeError(message)
         name = response.json().get("data", {}).get("name")
         if not isinstance(name, str) or not name:
             raise RuntimeError("ERPNext did not return a purchase order name.")
@@ -57,22 +71,32 @@ class ErpNextDraftWriter:
 
     def submit(self, name: str) -> None:
         """Submit the latest saved document. A name-only payload is rejected as stale."""
-        self._login()
-        current = self._client.get(
-            f"/api/resource/Purchase Order/{quote(name, safe='')}",
-            headers=self._headers(),
-        )
-        current.raise_for_status()
+        current = self._request("GET", f"/api/resource/Purchase Order/{quote(name, safe='')}")
+        if current.is_error:
+            raise RuntimeError(_erp_error(current))
         document = current.json().get("data")
         if not isinstance(document, dict):
             raise RuntimeError("ERPNext did not return the purchase order.")
-        response = self._client.post(
+        response = self._request(
+            "POST",
             "/api/method/frappe.client.submit",
-            headers=self._headers(),
             data={"doc": json.dumps(document, default=str)},
         )
         if response.is_error:
             raise RuntimeError(_erp_error(response))
+
+    def _request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        self._login()
+        response = self._client.request(method, url, headers=self._headers(), **kwargs)
+        if (
+            response.status_code in {401, 403}
+            and self._sid is not None
+            and not (self._settings.erpnext_api_key and self._settings.erpnext_api_secret)
+        ):
+            self._sid = None
+            self._login()
+            response = self._client.request(method, url, headers=self._headers(), **kwargs)
+        return response
 
     def _login(self) -> None:
         if self._sid or (self._settings.erpnext_api_key and self._settings.erpnext_api_secret):
@@ -85,7 +109,8 @@ class ErpNextDraftWriter:
                 "pwd": self._settings.erpnext_admin_password.get_secret_value(),
             },
         )
-        response.raise_for_status()
+        if response.is_error:
+            raise ErpRejectedError(_erp_error(response))
         self._sid = response.cookies.get("sid")
         if not self._sid:
             raise RuntimeError("ERPNext login did not return a session.")
@@ -109,7 +134,45 @@ def _erp_error(response: httpx.Response) -> str:
     try:
         body = response.json()
     except ValueError:
-        return f"ERPNext refused the submit ({response.status_code})."
-    exception = str(body.get("exception") or "")
-    detail = exception.split(":", 1)[-1].strip().split("\n", 1)[0]
-    return detail[:240] or f"ERPNext refused the submit ({response.status_code})."
+        text = response.text.strip()[:240]
+        return text or f"ERPNext returned HTTP {response.status_code}."
+    if isinstance(body, dict):
+        server_message = _server_message(body.get("_server_messages"))
+        if server_message:
+            return server_message[:240]
+        exception = str(body.get("exception") or "")
+        detail = exception.split(":", 1)[-1].strip().split("\n", 1)[0]
+        if detail:
+            return detail[:240]
+        message = body.get("message")
+        if isinstance(message, str) and message.strip():
+            return message.strip()[:240]
+    return f"ERPNext returned HTTP {response.status_code}."
+
+
+def _server_message(raw: object) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    try:
+        entries = json.loads(raw)
+    except ValueError:
+        return ""
+    if not isinstance(entries, list):
+        return ""
+    for entry in entries:
+        text = ""
+        if isinstance(entry, str):
+            try:
+                parsed = json.loads(entry)
+                if isinstance(parsed, dict) and isinstance(parsed.get("message"), str):
+                    text = parsed["message"]
+                else:
+                    text = entry
+            except ValueError:
+                text = entry
+        elif isinstance(entry, dict) and isinstance(entry.get("message"), str):
+            text = entry["message"]
+        cleaned = _HTML_TAGS.sub("", text).strip()
+        if cleaned:
+            return cleaned
+    return ""
