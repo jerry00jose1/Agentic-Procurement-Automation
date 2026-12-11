@@ -22,6 +22,7 @@ from procurement_agent.agent.recommendations import (
     recommend,
     render_recommendations,
 )
+from procurement_agent.agent.store import ConversationStore
 from procurement_agent.approvals.service import ApprovalVault
 from procurement_agent.erp.records import ProcurementRecords, StaticRecords
 
@@ -155,9 +156,11 @@ def run_conversation(
     today: date,
     conversation_id: str,
     records: ProcurementRecords | None = None,
+    conversations: ConversationStore | None = None,
     intent: BuyerIntent | None = None,
 ) -> tuple[str, FiledPurchase | None]:
-    saved = vault.conversation(conversation_id)
+    store = conversations or ConversationStore(vault.sessions)
+    saved = store.get(conversation_id)
     state = Conversation.model_validate_json(saved) if saved else Conversation()
     intent = intent or read_intent(model, text, state, today)
 
@@ -210,7 +213,11 @@ def run_conversation(
             state.objective = objective
             state.preferences = intent.preferences
             state.excluded_suppliers = exclusions
-        vault.save_conversation(conversation_id, state.model_dump_json())
+        store.save(
+            conversation_id,
+            state.model_dump_json(),
+            active_proposal_id=state.proposal_id,
+        )
         return render_recommendations(decision, facts), None
 
     if intent.selection_index is not None:
@@ -273,12 +280,13 @@ def run_conversation(
         state.required_by = None
         date_error = "The required date must be today or later."
 
-    # Invalidate the old button before requesting corrections or presenting a new revision.
+    # Mark an existing open proposal for invalidation if any purchase parameter changed.
+    supersede_id: str | None = None
     if current and any(
         value is not None
         for value in (intent.item, intent.supplier, intent.qty, intent.required_by)
     ):
-        vault.supersede(current.id, "purchase details changed; approve the new revision")
+        supersede_id = current.id
         state.proposal_id = None
         current = None
 
@@ -333,8 +341,14 @@ def run_conversation(
         state.supplier = chosen.supplier
     if state.item:
         state.context_item = state.item
-    vault.save_conversation(conversation_id, state.model_dump_json())
     if missing:
+        if supersede_id is not None:
+            vault.supersede(supersede_id, "purchase details changed; approve the new revision")
+        store.save(
+            conversation_id,
+            state.model_dump_json(),
+            active_proposal_id=state.proposal_id,
+        )
         prefix = f"{recommendation_text}\n\n" if recommendation_text else ""
         return prefix + " ".join(missing), None
 
@@ -344,13 +358,20 @@ def run_conversation(
     )
     if current is None:
         state.revision += 1
-        current = vault.stage(f"request:{state.request_id}:{state.revision}", order)
-        if previous_card and previous_card.slack_channel and previous_card.slack_ts:
-            current = vault.remember_slack(
-                current.id, previous_card.slack_channel, previous_card.slack_ts
-            )
+        current = vault.stage_revision(
+            f"request:{state.request_id}:{state.revision}",
+            order,
+            supersede_proposal_id=supersede_id,
+            reason="purchase details changed; approve the new revision",
+            slack_channel=previous_card.slack_channel if previous_card else None,
+            slack_ts=previous_card.slack_ts if previous_card else None,
+        )
         state.proposal_id = current.id
-        vault.save_conversation(conversation_id, state.model_dump_json())
+    store.save(
+        conversation_id,
+        state.model_dump_json(),
+        active_proposal_id=state.proposal_id,
+    )
     detail = (
         f"Prepared {state.qty:g} units of {state.item} from {chosen.supplier}, "
         f"required by {state.required_by.isoformat()}. "

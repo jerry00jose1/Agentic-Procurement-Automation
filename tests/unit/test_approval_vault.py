@@ -4,12 +4,14 @@ from pathlib import Path
 from threading import Barrier
 
 import pytest
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from procurement_agent.agent.store import ConversationStore
 from procurement_agent.approvals.errors import ApprovalError, ErpRejectedError
-from procurement_agent.approvals.models import Base, ProposalRow
+from procurement_agent.approvals.models import AuditEventRow, Base, ConversationRow, ProposalRow
 from procurement_agent.approvals.orders import DraftPurchaseOrder, PurchaseOrderLine
 from procurement_agent.approvals.service import ApprovalVault
 
@@ -218,3 +220,68 @@ def test_concurrent_approve_and_execute_creates_only_one_draft(tmp_path: Path) -
     assert writer.submits == 1
     assert "executed" in results
     assert any(item in {"invalid_state", "replayed"} for item in results)
+
+
+def test_line_total_sums_all_items() -> None:
+    order = DraftPurchaseOrder(
+        supplier="Delta Distribution LLC 068",
+        company="Northwind Components",
+        warehouse="Stores - NC",
+        transaction_date=date(2024, 6, 1),
+        schedule_date=date(2024, 6, 15),
+        items=[
+            PurchaseOrderLine(item_code="M01-01", qty=10, rate=4.5),
+            PurchaseOrderLine(item_code="M01-02", qty=2, rate=15.0),
+        ],
+    )
+    assert order.line_total() == 75.0
+
+
+def test_db_status_constraint_and_foreign_key_cascades(
+    vault: tuple[ApprovalVault, sessionmaker[Session]],
+) -> None:
+    store, sessions = vault
+    proposal = store.stage("req-fk-1", _order())
+    conversations = ConversationStore(sessions)
+    conversations.save("conv-1", '{"item":"M01-01"}', active_proposal_id=proposal.id)
+
+    # CheckConstraint rejects unknown statuses at the database level.
+    with sessions() as session:
+        row = session.get(ProposalRow, proposal.id)
+        assert row is not None
+        row.status = "bogus_status"
+        with pytest.raises(IntegrityError):
+            session.commit()
+        session.rollback()
+
+    # Deleting a proposal cascades to audit_events and sets buyer_conversations FK to NULL.
+    with sessions() as session:
+        row = session.get(ProposalRow, proposal.id)
+        assert row is not None
+        session.delete(row)
+        session.commit()
+
+    with sessions() as session:
+        assert session.scalar(select(func.count()).select_from(AuditEventRow)) == 0
+        conv = session.get(ConversationRow, "conv-1")
+        assert conv is not None
+        assert conv.active_proposal_id is None
+
+
+def test_stage_revision_atomically_supersedes_and_stages(
+    vault: tuple[ApprovalVault, sessionmaker[Session]],
+) -> None:
+    store, _sessions = vault
+    first = store.stage("req-rev-1", _order())
+    second = store.stage_revision(
+        "req-rev-2",
+        _order(supplier="Revised Supplier"),
+        supersede_proposal_id=first.id,
+        slack_channel="C1",
+        slack_ts="100.200",
+    )
+    old = store.get(first.id)
+    assert old is not None and old.status == "superseded"
+    assert second.status == "proposed"
+    assert second.slack_channel == "C1"
+    assert second.slack_ts == "100.200"

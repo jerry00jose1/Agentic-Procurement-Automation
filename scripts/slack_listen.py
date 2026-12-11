@@ -16,6 +16,7 @@ from slack_bolt.adapter.socket_mode import SocketModeHandler
 from slack_sdk.errors import SlackApiError
 
 from procurement_agent.agent.model import openai_chat_model
+from procurement_agent.agent.store import ConversationStore
 from procurement_agent.approvals.service import ApprovalVault, init_database
 from procurement_agent.approvals.writer import ErpNextDraftWriter
 from procurement_agent.config import Settings, get_settings
@@ -30,7 +31,9 @@ def main() -> None:
     settings = get_settings()
     logging.basicConfig(level=settings.app_log_level)
     bot_token, app_token, signing_secret = _tokens(settings)
-    vault = ApprovalVault(init_database(settings.database_url), settings.approver_user_ids)
+    sessions = init_database(settings.database_url)
+    vault = ApprovalVault(sessions, settings.approver_user_ids)
+    conversations = ConversationStore(sessions)
     writer = ErpNextDraftWriter(settings)
     model = openai_chat_model(settings)
     app = App(token=bot_token, signing_secret=signing_secret)
@@ -44,6 +47,7 @@ def main() -> None:
         _deliver(
             client,
             vault,
+            conversations,
             channel,
             _answer(settings, vault, model, text, conversation_id=conversation_id),
             conversation_id=conversation_id,
@@ -59,13 +63,14 @@ def main() -> None:
         root_ts = str(event.get("thread_ts") or event["ts"])
         # Each Slack thread is a conversation. Root message and its replies share this key.
         conversation_id = conversation_key(channel, str(event.get("user") or ""), root_ts)
-        if vault.conversation(conversation_id) is None:
-            command_context = vault.conversation(conversation_key(channel, "", root_ts))
+        if conversations.get(conversation_id) is None:
+            command_context = conversations.get(conversation_key(channel, "", root_ts))
             if command_context:
-                vault.save_conversation(conversation_id, command_context)
+                conversations.save(conversation_id, command_context)
         _deliver(
             client,
             vault,
+            conversations,
             settings.slack_channel_id,
             _answer(
                 settings,
@@ -143,6 +148,7 @@ def conversation_key(channel: str, user: str, thread_ts: str = "commands") -> st
 def _deliver(
     client: Any,
     vault: ApprovalVault,
+    conversations: ConversationStore,
     channel: str,
     reply: ItemReply,
     *,
@@ -172,10 +178,10 @@ def _deliver(
         vault.remember_slack(reply.proposal_id, channel, ts)
     # A /propose reply can become a normal Slack thread. Copy its durable context.
     if conversation_id and not thread_ts and isinstance(ts, str):
-        saved = vault.conversation(conversation_id)
+        saved = conversations.get(conversation_id)
         if saved:
             # Resolve this alias before user-specific keys in on_message.
-            vault.save_conversation(conversation_key(channel, "", ts), saved)
+            conversations.save(conversation_key(channel, "", ts), saved)
 
 
 def _act(

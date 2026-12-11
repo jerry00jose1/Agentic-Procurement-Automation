@@ -15,6 +15,7 @@ from tests.support import component_research_model
 
 from procurement_agent.agent.conversation import BuyerIntent, Conversation, resolve_date
 from procurement_agent.agent.recommendations import SupplierDecision
+from procurement_agent.agent.store import ConversationStore
 from procurement_agent.approvals.models import ProposalRow
 from procurement_agent.approvals.orders import DraftPurchaseOrder
 from procurement_agent.approvals.service import ApprovalVault, init_database
@@ -119,7 +120,7 @@ def test_three_scenarios_end_to_end_with_actual_writer_http_contract(demo):
     revised = demo.say("Make that 30 units.", intent("update", qty=30))
     stored = demo.vault.get(revised.proposal_id)
     assert stored.id != original.id
-    assert demo.vault.get(original.id).status == "rejected"
+    assert demo.vault.get(original.id).status == "superseded"
     assert stored.payload.items[0].qty == 30
     assert stored.payload.supplier == "Supplier X"
     assert stored.payload.schedule_date == date(2026, 11, 20)
@@ -292,7 +293,7 @@ def test_invalid_revision_disables_previous_button(demo):
     first = demo.prepare()
     reply = demo.say("Make that zero", intent("update", qty=0))
     assert reply.proposal_id is None
-    assert demo.vault.get(first.proposal_id).status == "rejected"
+    assert demo.vault.get(first.proposal_id).status == "superseded"
 
 
 def test_followup_is_scoped_to_conversation(demo):
@@ -346,14 +347,15 @@ def test_slack_delivery_updates_revised_card_and_threads_new_replies(demo):
             self.calls.append(kwargs)
 
     client = Client()
+    conversations = ConversationStore(demo.vault.sessions)
     prepared = demo.prepare()
-    slack["_deliver"](client, demo.vault, "C1", prepared, thread_ts="100.100")
+    slack["_deliver"](client, demo.vault, conversations, "C1", prepared, thread_ts="100.100")
     assert client.calls[-1]["thread_ts"] == "100.100"
     revised = demo.say("Make that 30", intent("update", qty=30))
-    slack["_deliver"](client, demo.vault, "C1", revised, thread_ts="100.100")
+    slack["_deliver"](client, demo.vault, conversations, "C1", revised, thread_ts="100.100")
     assert client.calls[-1]["ts"] == "111.222"
     assert "qty 30" in client.calls[-1]["text"]
-    state = Conversation.model_validate_json(demo.vault.conversation("demo"))
+    state = Conversation.model_validate_json(conversations.get("demo"))
     assert state.proposal_id == revised.proposal_id
 
 

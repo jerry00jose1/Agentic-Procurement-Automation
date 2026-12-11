@@ -12,6 +12,7 @@ from langchain_core.runnables import Runnable, RunnableLambda
 from sqlalchemy import func, select
 
 from procurement_agent.agent.graph import MAX_ROUNDS, MAX_TOOL_CALLS, build_buyer_graph
+from procurement_agent.agent.store import ConversationStore
 from procurement_agent.approvals.models import ProposalRow
 from procurement_agent.approvals.service import ApprovalVault, init_database
 
@@ -133,7 +134,7 @@ def test_combined_investigation_chooses_next_tool_from_actual_results(world):
     assert len(model.observed) == 4
     with sessions() as session:
         assert session.scalar(select(func.count()).select_from(ProposalRow)) == 0
-    assert vault.conversation("research") is None
+    assert ConversationStore(vault.sessions).get("research") is None
 
 
 def test_cannot_invent_source_identifiers_in_combined_answer(world):
@@ -258,7 +259,9 @@ def test_tool_cannot_drop_explicit_supplier_exclusions(world):
         "result"
     ]
     assert "Supplier Y" in text and "Supplier X" not in text and filed is None
-    state = json.loads(vault.conversation("research"))
+    saved = ConversationStore(vault.sessions).get("research")
+    assert saved is not None
+    state = json.loads(saved)
     assert state["excluded_suppliers"] == ["Supplier X"]
     assert state["objective"] == "cheapest"
 

@@ -7,12 +7,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
-from sqlalchemy import inspect, select, text, update
-from sqlalchemy.engine import Engine
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from procurement_agent.approvals.errors import ApprovalError, ErpRejectedError
-from procurement_agent.approvals.models import AuditEventRow, Base, ConversationRow, ProposalRow
+from procurement_agent.approvals.models import AuditEventRow, Base, ProposalRow
 from procurement_agent.approvals.orders import DraftPurchaseOrder
 
 ACTION = "create_draft_purchase_order"
@@ -50,24 +49,46 @@ class ApprovalVault:
         self._sessions = sessions
         self._approvers = approvers
 
-    def conversation(self, conversation_id: str) -> str | None:
-        with self._sessions() as session:
-            row = session.get(ConversationRow, conversation_id)
-            return None if row is None else row.state_json
-
-    def save_conversation(self, conversation_id: str, state_json: str) -> None:
-        with self._sessions() as session:
-            session.merge(ConversationRow(id=conversation_id, state_json=state_json))
-            session.commit()
+    @property
+    def sessions(self) -> sessionmaker[Session]:
+        return self._sessions
 
     def stage(self, idempotency_key: str, order: DraftPurchaseOrder) -> StoredProposal:
         """Save the order, or return the existing row for this key. Never overwrites it."""
+        return self.stage_revision(idempotency_key, order)
+
+    def stage_revision(
+        self,
+        idempotency_key: str,
+        order: DraftPurchaseOrder,
+        *,
+        supersede_proposal_id: str | None = None,
+        reason: str = "purchase details changed; approve the new revision",
+        slack_channel: str | None = None,
+        slack_ts: str | None = None,
+    ) -> StoredProposal:
+        """Atomically supersede an unapproved proposal (if given) and stage the new revision."""
         with self._sessions() as session:
             existing = session.scalar(
                 select(ProposalRow).where(ProposalRow.idempotency_key == idempotency_key)
             )
             if existing is not None:
                 return _stored(existing)
+            if supersede_proposal_id is not None:
+                previous = _require(session, supersede_proposal_id, for_update=True)
+                if not _claim_status(
+                    session,
+                    previous.id,
+                    expected="proposed",
+                    status="superseded",
+                ):
+                    _audit(session, previous.id, "supersede_denied", "system", previous.status)
+                    session.commit()
+                    raise ApprovalError(
+                        "invalid_state",
+                        f"Cannot supersede a {previous.status} proposal.",
+                    )
+                _audit(session, previous.id, "superseded", "system", reason)
             row = ProposalRow(
                 id=str(uuid.uuid4()),
                 idempotency_key=idempotency_key,
@@ -77,13 +98,15 @@ class ApprovalVault:
                 status="proposed",
                 approved_by=None,
                 erp_document_name=None,
-                slack_channel=None,
-                slack_ts=None,
+                slack_channel=slack_channel,
+                slack_ts=slack_ts,
                 created_at=_now(),
             )
             session.add(row)
             session.flush()
             _audit(session, row.id, "staged", "system", order.fingerprint())
+            if slack_channel and slack_ts:
+                _audit(session, row.id, "slack_posted", "system", slack_ts)
             session.commit()
             return _stored(row)
 
@@ -134,7 +157,7 @@ class ApprovalVault:
         """Close an unapproved proposal whose Slack message can no longer be edited."""
         with self._sessions() as session:
             row = _require(session, proposal_id, for_update=True)
-            if not _claim_status(session, row.id, expected="proposed", status="rejected"):
+            if not _claim_status(session, row.id, expected="proposed", status="superseded"):
                 _audit(session, row.id, "supersede_denied", "system", row.status)
                 session.commit()
                 raise ApprovalError("invalid_state", f"Cannot supersede a {row.status} proposal.")
@@ -446,17 +469,7 @@ def init_database(url: str) -> sessionmaker[Session]:
 
     engine = create_engine(url)
     Base.metadata.create_all(engine)
-    _ensure_slack_columns(engine)
     return sessionmaker(bind=engine, expire_on_commit=False)
-
-
-def _ensure_slack_columns(engine: Engine) -> None:
-    present = {column["name"] for column in inspect(engine).get_columns("proposals")}
-    with engine.begin() as connection:
-        if "slack_channel" not in present:
-            connection.execute(text("ALTER TABLE proposals ADD COLUMN slack_channel VARCHAR(64)"))
-        if "slack_ts" not in present:
-            connection.execute(text("ALTER TABLE proposals ADD COLUMN slack_ts VARCHAR(64)"))
 
 
 def _now() -> datetime:

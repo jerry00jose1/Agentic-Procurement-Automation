@@ -12,7 +12,7 @@ COMPOSE_PROJECT ?= agentic-procurement
 ERPNEXT_COMPOSE := docker/erpnext/docker-compose.yml
 APP_COMPOSE := docker/app/docker-compose.yml
 
-.PHONY: help install lint typecheck test eval up-erpnext down-erpnext logs-erpnext wait-erpnext probe seed up-app down-app init-db slack demo
+.PHONY: help install lint typecheck test eval up-erpnext down-erpnext logs-erpnext wait-erpnext probe seed up-app down-app init-db migrate slack demo
 
 help:
 	@echo "Agentic Procurement Automation"
@@ -86,7 +86,10 @@ report:
 	$(UV) run python scripts/report_exceptions.py
 
 init-db:
-	$(UV) run python scripts/init_approval_db.py
+	$(UV) run alembic upgrade head
+
+migrate:
+	$(UV) run alembic upgrade head
 
 slack:
 	PYTHONUNBUFFERED=1 $(UV) run python scripts/slack_listen.py

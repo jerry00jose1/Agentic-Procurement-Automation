@@ -31,8 +31,7 @@ class DraftPurchaseOrder(BaseModel):
     items: list[PurchaseOrderLine] = Field(min_length=1)
 
     def line_total(self) -> float:
-        line = self.items[0]
-        return line.qty * line.rate
+        return sum(line.qty * line.rate for line in self.items)
 
     def canonical_json(self) -> str:
         return json.dumps(self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))

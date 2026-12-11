@@ -28,6 +28,7 @@ from procurement_agent.agent.conversation import (
 from procurement_agent.agent.conversation import run_conversation as execute_action
 from procurement_agent.agent.evidence import invoice_row_payload, render_invoice_row
 from procurement_agent.agent.item_request import FiledPurchase, seller_facts
+from procurement_agent.agent.store import ConversationStore
 from procurement_agent.approvals.service import ApprovalVault
 from procurement_agent.domain.exceptions import InvoiceMismatch, invoice_mismatches
 from procurement_agent.erp.records import ProcurementRecords, StaticRecords
@@ -161,8 +162,10 @@ def build_buyer_graph(
     invoice_items: list[dict[str, Any]] | None = None,
     embedder: Embedder | None = None,
     records: ProcurementRecords | None = None,
+    conversations: ConversationStore | None = None,
 ) -> Any:
-    """Build a stateless, re-entrant graph. Durable buyer state remains in ApprovalVault."""
+    """Build a stateless, re-entrant graph. Durable buyer state lives in ConversationStore."""
+    store = conversations or ConversationStore(vault.sessions)
     source: ProcurementRecords = records or StaticRecords(
         orders or [],
         order_items or [],
@@ -180,11 +183,12 @@ def build_buyer_graph(
             today=today,
             conversation_id=conversation_id,
             records=source,
+            conversations=store,
             intent=intent,
         )
 
     def interpret(state: BuyerGraphState) -> dict[str, Any]:
-        saved = vault.conversation(conversation_id)
+        saved = store.get(conversation_id)
         context = Conversation.model_validate_json(saved) if saved else Conversation()
         intent = read_intent(model, state["text"], context, today)
         return {
