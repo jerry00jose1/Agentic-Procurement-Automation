@@ -12,7 +12,7 @@ from typing import Any
 import httpx
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
-from procurement_agent.config import Settings
+from procurement_agent.erp.http import ErpNextHttpBase
 
 PAGE_SIZE = 200
 
@@ -25,28 +25,13 @@ def _retryable(exc: BaseException) -> bool:
     return False
 
 
-class ErpNextReadClient:
-    def __init__(self, settings: Settings) -> None:
-        self._settings = settings
-        self._client = httpx.Client(
-            base_url=settings.erpnext_base_url.rstrip("/"),
-            timeout=settings.erpnext_timeout_seconds,
-            follow_redirects=True,
-        )
-        self._sid: str | None = None
-
-    def close(self) -> None:
-        self._client.close()
-
+class ErpNextReadClient(ErpNextHttpBase):
     def __enter__(self) -> ErpNextReadClient:
         self.login()
         return self
 
-    def __exit__(self, *args: object) -> None:
-        self.close()
-
     def login(self) -> None:
-        if self._settings.erpnext_api_key and self._settings.erpnext_api_secret:
+        if self._has_api_token() or self._sid:
             return
         response = self._request(
             "POST",
@@ -95,20 +80,6 @@ class ErpNextReadClient:
             if len(page) < PAGE_SIZE:
                 return rows
             start += PAGE_SIZE
-
-    def _headers(self) -> dict[str, str]:
-        headers = {
-            "Accept": "application/json",
-            "Host": self._settings.erpnext_site,
-            "X-Frappe-Site-Name": self._settings.erpnext_site,
-        }
-        if self._settings.erpnext_api_key and self._settings.erpnext_api_secret:
-            key = self._settings.erpnext_api_key.get_secret_value()
-            secret = self._settings.erpnext_api_secret.get_secret_value()
-            headers["Authorization"] = f"token {key}:{secret}"
-        elif self._sid:
-            headers["Cookie"] = f"sid={self._sid}"
-        return headers
 
     @retry(
         retry=retry_if_exception(_retryable),

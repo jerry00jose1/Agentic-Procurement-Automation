@@ -73,7 +73,6 @@ def run(limit: int = 0) -> None:
     order_numbers = sorted(orders)
     if limit:
         order_numbers = order_numbers[:limit]
-    selected = set(order_numbers)
 
     line_to_po_item: dict[str, tuple[str, str]] = {}
     created_pos = 0
@@ -99,7 +98,9 @@ def run(limit: int = 0) -> None:
     for key, lines in _group_invoices(invoice_lines).items():
         supplier_code, invoice_no = key
         linked_ids = [_norm_id(line["POLineID"]) for line in lines if _norm_id(line["POLineID"])]
-        if limit and (not linked_ids or any(line_id not in line_to_po_item for line_id in linked_ids)):
+        if limit and (
+            not linked_ids or any(line_id not in line_to_po_item for line_id in linked_ids)
+        ):
             continue
         try:
             _ensure_purchase_invoice(
@@ -217,13 +218,14 @@ def _expense_account() -> str:
 def _ensure_warehouse(name: str) -> None:
     if frappe.db.exists("Warehouse", name):
         return
-    warehouse_name = name.replace(f" - {frappe.db.get_value('Company', COMPANY, 'abbr')}", "")
+    abbr = frappe.db.get_value("Company", COMPANY, "abbr")
+    warehouse_name = name.replace(f" - {abbr}", "")
     frappe.get_doc(
         {
             "doctype": "Warehouse",
             "warehouse_name": warehouse_name,
             "company": COMPANY,
-            "parent_warehouse": f"All Warehouses - {frappe.db.get_value('Company', COMPANY, 'abbr')}",
+            "parent_warehouse": f"All Warehouses - {abbr}",
         }
     ).insert(ignore_permissions=True)
 

@@ -11,13 +11,10 @@ def order_card(
     decision: str,
     stored: StoredProposal,
     *,
-    notice: str | None = None,
     submit_limit: float = 5000,
 ) -> tuple[str, list[dict[str, Any]]]:
     """The model's decision, then the exact order the button will file."""
     body = decision.strip()
-    if notice:
-        body = f"{notice}\n\n{body}" if body else notice
     draft = _draft(stored, submit_limit)
     text = f"{body}\n\n{draft}" if body else draft
     blocks: list[dict[str, Any]] = []

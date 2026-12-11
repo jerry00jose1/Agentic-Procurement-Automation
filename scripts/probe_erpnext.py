@@ -15,7 +15,6 @@ from typing import Any
 import httpx
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-
 ROOT = Path(__file__).resolve().parents[1]
 DOCTYPES = [
     "Company",

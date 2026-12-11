@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import math
 from typing import Protocol
+from weakref import WeakKeyDictionary
 
 from procurement_agent.config import get_settings
 from procurement_agent.policy.corpus import PolicyChunk, load_policy
 
-_CACHE: dict[tuple[int, tuple[str, ...]], list[tuple[PolicyChunk, list[float]]]] = {}
+_CACHE: WeakKeyDictionary[
+    Embedder,
+    dict[tuple[str, ...], list[tuple[PolicyChunk, list[float]]]],
+] = WeakKeyDictionary()
 
 
 class Embedder(Protocol):
@@ -50,12 +54,13 @@ def retrieve(
     sections = chunks if chunks is not None else load_policy()
     if not sections or limit <= 0:
         return []
-    key = (id(embedder), tuple(section.id for section in sections))
-    indexed = _CACHE.get(key)
+    key = tuple(section.id for section in sections)
+    per_embedder = _CACHE.setdefault(embedder, {})
+    indexed = per_embedder.get(key)
     if indexed is None:
         vectors = embedder.embed([section.text for section in sections])
         indexed = list(zip(sections, vectors, strict=True))
-        _CACHE[key] = indexed
+        per_embedder[key] = indexed
     query_vector = embedder.embed([query])[0]
     ranked = sorted(indexed, key=lambda pair: _cosine(query_vector, pair[1]), reverse=True)
     return [section for section, _vector in ranked[:limit]]

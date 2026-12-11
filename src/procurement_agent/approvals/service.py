@@ -110,13 +110,6 @@ class ApprovalVault:
             session.commit()
             return _stored(row)
 
-    def get_by_key(self, idempotency_key: str) -> StoredProposal | None:
-        with self._sessions() as session:
-            row = session.scalar(
-                select(ProposalRow).where(ProposalRow.idempotency_key == idempotency_key)
-            )
-            return None if row is None else _stored(row)
-
     def get(self, proposal_id: str) -> StoredProposal | None:
         with self._sessions() as session:
             row = session.get(ProposalRow, proposal_id)

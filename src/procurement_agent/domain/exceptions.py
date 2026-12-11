@@ -76,7 +76,7 @@ def supplier_performance(
     receipts: list[dict[str, Any]],
 ) -> list[SupplierPerformance]:
     supplier_of = {row["name"]: row.get("supplier") or "" for row in orders}
-    posted_on = {row["name"]: _as_date(row.get("posting_date")) for row in receipts}
+    posted_on = {row["name"]: as_date(row.get("posting_date")) for row in receipts}
     receipt_date_of: dict[str, date] = {}
     for item in receipt_items:
         po_item = item.get("purchase_order_item")
@@ -161,11 +161,11 @@ def _need_by(item: dict[str, Any]) -> date | None:
     description = item.get("description") or ""
     match = _NEED_BY.search(description)
     if match:
-        return _as_date(match.group(1))
-    return _as_date(item.get("schedule_date"))
+        return as_date(match.group(1))
+    return as_date(item.get("schedule_date"))
 
 
-def _as_date(value: object) -> date | None:
+def as_date(value: object) -> date | None:
     if value is None or value == "":
         return None
     if isinstance(value, date):

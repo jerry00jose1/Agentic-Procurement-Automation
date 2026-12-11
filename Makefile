@@ -12,7 +12,7 @@ COMPOSE_PROJECT ?= agentic-procurement
 ERPNEXT_COMPOSE := docker/erpnext/docker-compose.yml
 APP_COMPOSE := docker/app/docker-compose.yml
 
-.PHONY: help install lint typecheck test eval up-erpnext down-erpnext logs-erpnext wait-erpnext probe seed up-app down-app init-db migrate slack demo
+.PHONY: help install lint typecheck test eval up-erpnext down-erpnext logs-erpnext wait-erpnext probe seed up-app down-app init-db migrate slack
 
 help:
 	@echo "Agentic Procurement Automation"
@@ -93,6 +93,3 @@ migrate:
 
 slack:
 	PYTHONUNBUFFERED=1 $(UV) run python scripts/slack_listen.py
-
-demo:
-	@echo "Primary Slack → ERPNext demo lands after Stage 6."

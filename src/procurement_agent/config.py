@@ -23,8 +23,6 @@ class Settings(BaseSettings):
 
     app_env: Literal["local", "test", "prod"] = "local"
     app_log_level: str = "INFO"
-    app_host: str = "0.0.0.0"
-    app_port: int = 8000
     app_timezone: str = "Europe/Berlin"
 
     erpnext_base_url: str = "http://localhost:8080"
@@ -37,16 +35,12 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql+psycopg://procurement:procurement@localhost:5433/procurement"
 
-    llm_provider: Literal["openai", "deepseek", "anthropic", "gemini"] = "openai"
+    llm_provider: Literal["openai"] = "openai"
     llm_model: str = "gpt-4.1-mini"
     openai_api_key: SecretStr | None = None
-    deepseek_api_key: SecretStr | None = None
-    anthropic_api_key: SecretStr | None = None
-    google_api_key: SecretStr | None = None
 
-    embedding_provider: Literal["local", "openai"] = "local"
+    embedding_provider: Literal["local"] = "local"
     embedding_model: str = "BAAI/bge-small-en-v1.5"
-    openai_embedding_model: str = "text-embedding-3-small"
 
     slack_bot_token: SecretStr | None = None
     slack_app_token: SecretStr | None = None

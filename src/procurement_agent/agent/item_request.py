@@ -11,7 +11,7 @@ from typing import Any
 
 from procurement_agent.approvals.orders import DraftPurchaseOrder, PurchaseOrderLine
 from procurement_agent.approvals.service import StoredProposal
-from procurement_agent.domain.exceptions import _as_date, supplier_performance
+from procurement_agent.domain.exceptions import as_date, supplier_performance
 
 _LEAD_TIME_DAYS = 14
 
@@ -34,7 +34,6 @@ class SellerFact:
 class FiledPurchase:
     stored: StoredProposal
     posted_anew: bool
-    notice: str | None = None
 
 
 def seller_facts(
@@ -113,7 +112,7 @@ def _sellers(
         order = order_of.get(parent) or {}
         company = str(order.get("company") or "")
         warehouse = str(item.get("warehouse") or "")
-        when = _as_date(order.get("transaction_date"))
+        when = as_date(order.get("transaction_date"))
         qty = float(item.get("qty") or 0)
         rate = float(item.get("rate") or 0)
         if not supplier or not company or not warehouse or when is None or qty <= 0 or rate <= 0:

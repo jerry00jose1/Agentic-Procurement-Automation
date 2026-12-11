@@ -1,5 +1,4 @@
 import json
-import runpy
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -23,6 +22,7 @@ from procurement_agent.approvals.writer import ErpNextDraftWriter
 from procurement_agent.config import Settings
 from procurement_agent.slack.decisions import apply_decision
 from procurement_agent.slack.item_reply import reply_to_text
+from procurement_agent.slack.listener import deliver_reply, handle_action
 from procurement_agent.slack.messages import button_values
 
 TODAY = date(2026, 11, 13)
@@ -334,8 +334,6 @@ def test_dates_have_a_defined_calendar_interpretation(phrase, expected):
 
 
 def test_slack_delivery_updates_revised_card_and_threads_new_replies(demo):
-    slack = runpy.run_path(str(ROOT / "scripts/slack_listen.py"))
-
     class Client:
         calls: list[dict[str, Any]] = []
 
@@ -349,10 +347,10 @@ def test_slack_delivery_updates_revised_card_and_threads_new_replies(demo):
     client = Client()
     conversations = ConversationStore(demo.vault.sessions)
     prepared = demo.prepare()
-    slack["_deliver"](client, demo.vault, conversations, "C1", prepared, thread_ts="100.100")
+    deliver_reply(client, demo.vault, conversations, "C1", prepared, thread_ts="100.100")
     assert client.calls[-1]["thread_ts"] == "100.100"
     revised = demo.say("Make that 30", intent("update", qty=30))
-    slack["_deliver"](client, demo.vault, conversations, "C1", revised, thread_ts="100.100")
+    deliver_reply(client, demo.vault, conversations, "C1", revised, thread_ts="100.100")
     assert client.calls[-1]["ts"] == "111.222"
     assert "qty 30" in client.calls[-1]["text"]
     state = Conversation.model_validate_json(conversations.get("demo"))
@@ -360,7 +358,6 @@ def test_slack_delivery_updates_revised_card_and_threads_new_replies(demo):
 
 
 def test_stale_click_does_not_remove_the_new_card(demo):
-    slack = runpy.run_path(str(ROOT / "scripts/slack_listen.py"))
     first = demo.prepare()
     demo.vault.remember_slack(first.proposal_id, "C1", "123.456")
     revised = demo.say("Make that 30 units", intent("update", qty=30))
@@ -391,9 +388,9 @@ def test_stale_click_does_not_remove_the_new_card(demo):
         "channel": {"id": "C1"},
         "message": {"ts": "123.456"},
     }
-    slack["_act"](demo.vault, Writer(), body, client, "approve_proposal")
+    handle_action(demo.vault, Writer(), body, client, "approve_proposal")
     assert len(client.ephemeral) == 1 and not client.updated
     body["actions"] = [{"value": revised.proposal_id}]
-    slack["_act"](demo.vault, Writer(), body, client, "approve_proposal", "http://localhost:8080")
+    handle_action(demo.vault, Writer(), body, client, "approve_proposal", "http://localhost:8080")
     assert "http://localhost:8080/app/purchase-order/PO-DEMO" in client.updated[-1]["text"]
     assert client.updated[-1]["blocks"] == []
